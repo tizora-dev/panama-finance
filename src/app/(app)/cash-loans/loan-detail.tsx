@@ -10,7 +10,7 @@ import { WaivePenalty } from "@/components/waive-penalty";
 import { TopUpPanel } from "@/components/top-up-panel";
 import { WriteOffPanel } from "@/components/write-off-panel";
 import { SettlementPanel } from "@/components/settlement-panel";
-import { owedNow } from "@/lib/loans/settlement";
+import { owedNow, settledRows } from "@/lib/loans/settlement";
 import { requireSession } from "@/lib/auth";
 import { reducingInputFor, reducingRowsFor } from "@/lib/loans/reducing-sync";
 import { currentTerms } from "@/lib/loans/terms";
@@ -279,6 +279,27 @@ export async function LoanDetail({
     })),
     loan.interestMethod === "REDUCING",
   );
+  // A settled loan has nothing left to pay: its rows show no balance and no interest never owed.
+  const closedRows =
+    loan.status === "SETTLED"
+      ? settledRows(
+          loan.instalments.map((item) => ({
+            number: item.number,
+            principalDuePaise: decimalToPaise(item.principalDue),
+            interestDuePaise: decimalToPaise(item.interestDue),
+            penaltyPaise: decimalToPaise(item.penalty),
+            principalPaidPaise: decimalToPaise(item.principalPaid),
+            interestPaidPaise: decimalToPaise(item.interestPaid),
+            penaltyPaidPaise: decimalToPaise(item.penaltyPaid),
+          })),
+          reducing,
+        )
+      : null;
+  /** What a discounted pay-off gave up on one instalment ("" when there is nothing to say). */
+  const givenUpNote = (number: number) => {
+    const paise = loan.settlement ? 0 : (closedRows?.get(number)?.givenUpPaise ?? 0);
+    return paise > 0 ? `${formatPaise(paise)} given up` : "";
+  };
   /** The badge of one instalment. A settled loan asks for nothing more, so nothing shows as due. */
   const shownState = (worked: InstalmentState, number: number): ShownState => {
     if (worked === "PAID") return partPaid.has(number) ? "PART_MOVED" : "PAID";
@@ -793,8 +814,10 @@ export async function LoanDetail({
                 : stateLabels[state];
             const unpaidPenalty = decimalToPaise(item.penalty) - decimalToPaise(item.penaltyPaid);
             const was = wasNote(item, line, loan.carryForwards);
+            const closed = closedRows?.get(item.number);
             const notes = [
               ...(was ? [was] : []),
+              ...(givenUpNote(item.number) ? [givenUpNote(item.number)] : []),
               ...(decimalToPaise(item.interestWaived) > 0
                 ? [`${formatPaise(decimalToPaise(item.interestWaived))} interest waived`]
                 : []),
@@ -822,7 +845,7 @@ export async function LoanDetail({
                     {stateText}
                   </span>
                 }
-                amount={movedTo ? "–" : formatPaise(line.expectedPaise)}
+                amount={movedTo ? "–" : formatPaise(closed?.expectedPaise ?? line.expectedPaise)}
                 amountCaption={movedTo ? "Moved on" : "Expected"}
                 extra={
                   unpaidPenalty > 0 ? (
@@ -847,13 +870,19 @@ export async function LoanDetail({
                       ]
                     : []),
                   { label: "Principal", value: formatPaise(decimalToPaise(item.principalDue)) },
-                  { label: "Interest", value: formatPaise(decimalToPaise(item.interestDue)) },
-                  { label: "Expected", value: formatPaise(line.expectedPaise) },
+                  {
+                    label: "Interest",
+                    value: formatPaise(closed?.interestPaise ?? decimalToPaise(item.interestDue)),
+                  },
+                  {
+                    label: "Expected",
+                    value: formatPaise(closed?.expectedPaise ?? line.expectedPaise),
+                  },
                   { label: "Received", value: formatPaise(line.receivedPaise) },
                   ...(hasPenalty
                     ? [{ label: "Penalty", value: formatPaise(line.penaltyPaise) }]
                     : []),
-                  { label: "Balance", value: formatPaise(balanceOf(line)) },
+                  { label: "Balance", value: formatPaise(closed ? 0 : balanceOf(line)) },
                   { label: "Status", value: stateText },
                   ...topUpsAt(item.number).map((top) => ({
                     label: "Refinance",
@@ -899,6 +928,7 @@ export async function LoanDetail({
                 const worked = stateOf(line, today);
                 const state = shownState(worked, item.number);
                 const movedTo = movedOutTo(item, line, loan.carryForwards);
+                const closed = closedRows?.get(item.number);
                 return (
                   <Fragment key={item.id}>
                     {topUpsAt(item.number).map((top) => (
@@ -933,10 +963,14 @@ export async function LoanDetail({
                         {movedTo ? emptied : formatPaise(decimalToPaise(item.principalDue))}
                       </td>
                       <td className="px-5 py-3 text-right">
-                        {movedTo ? emptied : formatPaise(decimalToPaise(item.interestDue))}
+                        {movedTo
+                          ? emptied
+                          : formatPaise(closed?.interestPaise ?? decimalToPaise(item.interestDue))}
                       </td>
                       <td className="px-5 py-3 text-right font-medium">
-                        {movedTo ? emptied : formatPaise(line.expectedPaise)}
+                        {movedTo
+                          ? emptied
+                          : formatPaise(closed?.expectedPaise ?? line.expectedPaise)}
                       </td>
                       <td className="px-5 py-3 text-right">
                         {movedTo ? emptied : formatPaise(line.receivedPaise)}
@@ -947,7 +981,7 @@ export async function LoanDetail({
                         </td>
                       )}
                       <td className="px-5 py-3 text-right">
-                        {movedTo ? emptied : formatPaise(balanceOf(line))}
+                        {movedTo ? emptied : formatPaise(closed ? 0 : balanceOf(line))}
                       </td>
                       <td className="px-5 py-3">
                         <span
@@ -962,6 +996,11 @@ export async function LoanDetail({
                         {decimalToPaise(item.interestWaived) > 0 && (
                           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                             {formatPaise(decimalToPaise(item.interestWaived))} interest waived
+                          </p>
+                        )}
+                        {givenUpNote(item.number) && (
+                          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                            {givenUpNote(item.number)}
                           </p>
                         )}
                         {wasNote(item, line, loan.carryForwards) && (

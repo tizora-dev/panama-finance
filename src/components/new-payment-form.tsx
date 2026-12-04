@@ -8,7 +8,6 @@ import { useCompany } from "@/components/company-context";
 import { MAX_FILE_BYTES } from "@/lib/attachments/rules";
 import { formatDate } from "@/lib/loans/summary";
 import { formatPaise, parseMoneyToPaise } from "@/lib/money";
-import { latestPaymentDay } from "@/lib/time";
 import { BANKS } from "@/lib/payments/banks";
 import {
   allocateReducingPayment,
@@ -744,7 +743,6 @@ export function NewPaymentForm({
               type="datetime-local"
               className={inputClass}
               value={effectivePaidAt}
-              max={today ? `${latestPaymentDay(today)}T23:59` : undefined}
               onChange={(event) => setPaidAt(event.target.value)}
             />
             {datedAhead && (

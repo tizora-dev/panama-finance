@@ -14,7 +14,7 @@ import { settlePayment, type Settled } from "@/lib/payments/settle";
 import { BANKS } from "@/lib/payments/banks";
 import { syncNotifications } from "@/lib/notifications/sync";
 import { accrueLoan, loadRuleConfig } from "@/lib/penalties/accrue";
-import { latestPaymentDay, localToUtc, nowLocalIn, PAYMENT_DAYS_AHEAD } from "@/lib/time";
+import { localToUtc, nowLocalIn } from "@/lib/time";
 
 // Owners and Collection Agents may both enter payments for companies they belong to.
 // Only an Owner may reverse one. Access always comes from the signed-in user's memberships.
@@ -161,13 +161,6 @@ export async function createPayment(input: unknown): Promise<CreatePaymentResult
   });
   const paidAt = localToUtc(data.paidAtLocal, company?.timezone ?? "Asia/Kolkata");
   if (!paidAt) return { ok: false, error: "Enter the date and time of the payment." };
-  const todayThere = todayIn(company?.timezone ?? "Asia/Kolkata");
-  if (data.paidAtLocal.slice(0, 10) > latestPaymentDay(todayThere)) {
-    return {
-      ok: false,
-      error: `The payment date can be at most ${PAYMENT_DAYS_AHEAD} days ahead.`,
-    };
-  }
 
   // A Collection Agent is always the collector of their own entries. An Owner may name any active
   // member of the company (for example the agent who brought the money).

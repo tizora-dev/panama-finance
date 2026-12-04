@@ -115,3 +115,41 @@ export function planSettlement(input: SettlementInput): Result<SettlementPlan> {
     },
   };
 }
+
+export type SettledRow = {
+  /** Interest that was really asked on this instalment. */
+  interestPaise: number;
+  expectedPaise: number;
+  /** What was still unpaid when the loan was closed; nobody will be asked for it. */
+  givenUpPaise: number;
+};
+
+/**
+ * The schedule of a settled loan, for display. Nothing is due on it any more. On a reducing-balance
+ * loan, interest on instalments after the one that was running was never owed, so it is not shown.
+ */
+export function settledRows(
+  instalments: (InstalmentFigures & { number: number })[],
+  reducing: boolean,
+): Map<number, SettledRow> {
+  const ordered = [...instalments].sort((a, b) => a.number - b.number);
+  const running = ordered.find(
+    (item) =>
+      item.interestDuePaise > item.interestPaidPaise ||
+      item.principalDuePaise > item.principalPaidPaise,
+  )?.number;
+  return new Map(
+    ordered.map((item) => {
+      const neverOwed = reducing && running !== undefined && item.number > running;
+      const interestPaise = neverOwed ? item.interestPaidPaise : item.interestDuePaise;
+      const givenUpPaise =
+        Math.max(0, item.principalDuePaise - item.principalPaidPaise) +
+        Math.max(0, interestPaise - item.interestPaidPaise) +
+        Math.max(0, item.penaltyPaise - item.penaltyPaidPaise);
+      return [
+        item.number,
+        { interestPaise, expectedPaise: item.principalDuePaise + interestPaise, givenUpPaise },
+      ];
+    }),
+  );
+}

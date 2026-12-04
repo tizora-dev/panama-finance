@@ -65,18 +65,6 @@ export function nowLocalIn(timeZone: string, at: Date = new Date()): string {
   return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}`;
 }
 
-/**
- * A payment may be dated ahead (the customer pays before the instalment date and the receipt carries
- * that date), up to this many days.
- */
-export const PAYMENT_DAYS_AHEAD = 31;
-
-/** The latest day (YYYY-MM-DD) a payment may be dated, given today. */
-export function latestPaymentDay(today: string): string {
-  const [y, m, d] = today.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + PAYMENT_DAYS_AHEAD)).toISOString().slice(0, 10);
-}
-
 /** A moment shown in the zone, for example "12 Oct 2026, 04:30 pm". */
 export function formatDateTime(value: Date | string, timeZone: string): string {
   return new Intl.DateTimeFormat("en-GB", {

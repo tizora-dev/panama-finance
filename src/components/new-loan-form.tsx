@@ -19,7 +19,13 @@ import {
   type InterestType,
   type PaymentFrequency,
 } from "@/lib/loans/schedule";
-import { allDueDates, payableSoFar, planExistingReducing } from "@/lib/loans/reducing";
+import {
+  allDueDates,
+  parseRateThousandths,
+  payableSoFar,
+  periodInterest,
+  planExistingReducing,
+} from "@/lib/loans/reducing";
 import { planLoanByMethod, type InterestMethod } from "@/lib/loans/plan";
 import { formatDate } from "@/lib/loans/summary";
 import { formatPaise, parseMoneyToPaise } from "@/lib/money";
@@ -218,8 +224,28 @@ export function NewLoanForm({
   const paidRows = plan.ok ? plan.value.rows.filter((row) => paid.includes(row.number)) : [];
   const paidPaise = paidRows.reduce((sum, row) => sum + row.expectedPaise, 0);
 
+  // A reducing loan is never repaid if the instalment does not even cover the first interest.
+  const rate = reducing ? parseRateThousandths(interestValue) : null;
+  const eachPaise = parseMoneyToPaise(instalmentAmount);
+  const firstInterestPaise =
+    rate === null ? 0 : periodInterest(parseMoneyToPaise(principal) ?? 0, rate);
+  const instalmentTooSmall =
+    eachPaise !== null &&
+    eachPaise > 0 &&
+    firstInterestPaise > 0 &&
+    eachPaise <= firstInterestPaise;
+  const [showTooSmall, setShowTooSmall] = useState(false);
+  // Asked when a field is left, so the popup does not open while the amount is still being typed.
+  const checkInstalment = () => {
+    if (instalmentTooSmall) setShowTooSmall(true);
+  };
+
   const submit = () => {
     setError(null);
+    if (instalmentTooSmall) {
+      setShowTooSmall(true);
+      return;
+    }
     if (!chosenCustomer) {
       setError("Choose the customer.");
       return;
@@ -443,6 +469,7 @@ export function NewLoanForm({
                 className={inputClass}
                 value={principal}
                 onChange={(event) => setPrincipal(event.target.value)}
+                onBlur={checkInstalment}
               />
             </Field>
           )}
@@ -676,6 +703,7 @@ export function NewLoanForm({
               className={inputClass}
               value={interestValue}
               onChange={(event) => setInterestValue(event.target.value)}
+              onBlur={checkInstalment}
             />
           </Field>
         </section>
@@ -750,6 +778,7 @@ export function NewLoanForm({
                 className={inputClass}
                 value={instalmentAmount}
                 onChange={(event) => setInstalmentAmount(event.target.value)}
+                onBlur={checkInstalment}
               />
             </Field>
           )}
@@ -881,7 +910,7 @@ export function NewLoanForm({
           )}
         </section>
 
-        {!reducing && (
+        {!reducing && isAppliance && (
           <section className={card}>
             <label className="flex items-start gap-3 text-sm">
               <input
@@ -1317,6 +1346,36 @@ export function NewLoanForm({
           </Link>
         </div>
       </form>
+
+      {showTooSmall && (
+        <dialog
+          ref={(node) => {
+            if (node && !node.open) node.showModal();
+          }}
+          aria-labelledby="too-small-title"
+          onClose={() => setShowTooSmall(false)}
+          className="m-auto w-[min(28rem,calc(100vw-2rem))] rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-xl backdrop:bg-slate-900/50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+        >
+          <h3 id="too-small-title" className="font-semibold">
+            Instalment amount is too small
+          </h3>
+          <p className="mt-2 text-sm">
+            The interest is {Number(interestValue)}% of{" "}
+            {formatPaise(parseMoneyToPaise(principal) ?? 0)}, which is{" "}
+            <strong>{formatPaise(firstInterestPaise)}</strong>. The amount of each instalment must
+            be more than <strong>{formatPaise(firstInterestPaise)}</strong>.
+          </p>
+          <div className="mt-4 flex justify-end">
+            <button
+              type="button"
+              onClick={() => setShowTooSmall(false)}
+              className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            >
+              OK
+            </button>
+          </div>
+        </dialog>
+      )}
     </div>
   );
 }

@@ -9,6 +9,7 @@ import { db } from "@/lib/db";
 import { addDays } from "@/lib/loans/collections";
 import { displayStatus, loanStatusLabels, type LoanStatus } from "@/lib/loans/status";
 import { loadShortInstalments } from "@/lib/loans/reducing-sync";
+import { settledRows } from "@/lib/loans/settlement";
 import {
   balanceOf,
   formatDate,
@@ -846,15 +847,32 @@ async function statement(session: AppSession, params: ReportParams): Promise<Res
       status: loanStatusLabels[status],
     });
     if (open || single) {
+      // A settled loan: no balance, and no interest that was never owed.
+      const closedRows =
+        loan.status === "SETTLED"
+          ? settledRows(
+              loan.instalments.map((item) => ({
+                number: item.number,
+                principalDuePaise: decimalToPaise(item.principalDue),
+                interestDuePaise: decimalToPaise(item.interestDue),
+                penaltyPaise: decimalToPaise(item.penalty),
+                principalPaidPaise: decimalToPaise(item.principalPaid),
+                interestPaidPaise: decimalToPaise(item.interestPaid),
+                penaltyPaidPaise: decimalToPaise(item.penaltyPaid),
+              })),
+              loan.kind !== "APPLIANCE" && loan.interestMethod === "REDUCING",
+            )
+          : null;
       for (const line of instalmentLines) {
-        const balance = balanceOf(line);
+        const closed = closedRows?.get(line.number);
+        const balance = closed ? 0 : balanceOf(line);
         // A statement of one loan shows every instalment, paid ones too.
         if (balance === 0 && !single) continue;
         unpaidRows.push({
           account: loan.code,
           number: line.number,
           due: line.dueDate,
-          expected: line.expectedPaise,
+          expected: closed?.expectedPaise ?? line.expectedPaise,
           received: line.receivedPaise,
           penalty: line.penaltyPaise,
           balance,
@@ -865,7 +883,7 @@ async function statement(session: AppSession, params: ReportParams): Promise<Res
               : line.short
                 ? "Part paid, moved to next"
                 : // A settled loan asks for nothing more; what was unpaid is only history.
-                  loan.status === "SETTLED" && balance > 0
+                  closed && balanceOf(line) > 0
                   ? "Settled"
                   : {
                       OVERDUE: "Overdue",
