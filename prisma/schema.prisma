@@ -1,0 +1,1016 @@
+// Tenancy foundation for the Finance Collection System (proposed for review; nothing is migrated yet).
+// The connection URL lives in prisma.config.ts, not here (Prisma 7).
+// Provider "mysql" also covers MariaDB (XAMPP ships MariaDB 10.4).
+//
+// Isolation design, in short:
+//   * Every business table added later carries a companyId and a unique (companyId, id) pair, so
+//     related rows can use composite foreign keys that cannot point across companies.
+//   * A user only reaches a company through an active CompanyMembership.
+//   * Super Admin is a platform flag on User and grants no company access by itself.
+//   * Rows that matter for accountability are never hard-deleted; they are deactivated.
+
+datasource db {
+  provider = "mysql"
+}
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+/// What a person may do inside one company. A user can hold a different role in each company.
+enum CompanyRole {
+  OWNER
+  AGENT
+}
+
+/// Whether the audited action went through.
+enum AuditOutcome {
+  SUCCESS
+  DENIED
+  FAILURE
+}
+
+/// A business that uses the system (Company A, Company B, and any added later).
+model Company {
+  id                    String    @id @default(uuid()) @db.VarChar(36)
+  /// Short URL-safe name used in addresses, for example /company-a/dashboard. Lower case.
+  slug                  String    @unique @db.VarChar(64)
+  name                  String    @db.VarChar(150)
+  legalName             String?   @db.VarChar(200)
+  registrationNumber    String?   @db.VarChar(100)
+  taxNumber             String?   @db.VarChar(100)
+  address               String?   @db.VarChar(500)
+  /// The company's own logo as a small image (data URL), shown on receipts.
+  logoData              String?   @db.MediumText
+  phone                 String?   @db.VarChar(30)
+  email                 String?   @db.VarChar(254)
+  /// ASSUMPTION to confirm with the client: currency and time zone defaults.
+  currencyCode          String    @default("INR") @db.VarChar(3)
+  timezone              String    @default("Asia/Kolkata") @db.VarChar(64)
+  /// An inactive company cannot be entered by anyone, but its data is kept.
+  isActive              Boolean   @default(true)
+  /// When the notifications of this company were last brought up to date.
+  notificationsSyncedAt DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  memberships         CompanyMembership[]
+  auditLogs           AuditLog[]
+  customers           Customer[]
+  cashLoans           CashLoan[]
+  instalments         LoanInstalment[]
+  payments            Payment[]
+  allocations         PaymentAllocation[]
+  assignments         CustomerAssignment[]
+  penaltyRule         PenaltyRule?
+  penaltyEntries      PenaltyEntry[]
+  loanRestructures    LoanRestructure[]
+  loanTopUps          LoanTopUp[]
+  loanWriteOffs       LoanWriteOff[]
+  loanSettlements     LoanSettlement[]
+  carryForwards       InstalmentCarryForward[]
+  notifications       Notification[]
+  attachments         Attachment[]
+  followUps           FollowUp[]
+  notificationSetting NotificationSetting?
+  messageTemplates    MessageTemplate[]
+
+  @@map("companies")
+}
+
+/// A person who borrows from or buys on instalments from one company.
+/// Every customer belongs to exactly one company; the same real person is a separate row per company.
+model Customer {
+  id                      String         @id @default(uuid()) @db.VarChar(36)
+  companyId               String         @db.VarChar(36)
+  /// Human-friendly code, unique inside the company (for example C-1004).
+  code                    String         @db.VarChar(20)
+  name                    String         @db.VarChar(150)
+  mobile                  String         @db.VarChar(20)
+  address                 String?        @db.VarChar(500)
+  area                    String         @db.VarChar(100)
+  landmark                String?        @db.VarChar(200)
+  /// PIN code / ZIP code (optional).
+  postalCode              String?        @db.VarChar(12)
+  /// Optional identification details: the customer's main ID document (passport, SSN, national ID). Free text, never copied into the audit log.
+  identification          String?        @db.VarChar(200)
+  /// Who referred this customer (both empty for a direct customer).
+  referenceName           String?        @db.VarChar(150)
+  referenceMobile         String?        @db.VarChar(20)
+  /// Cédula (national ID) number of the person who referred this customer (optional).
+  referenceIdentification String?        @db.VarChar(200)
+  /// How the referring person is related to the customer (free text, for example Father or Friend).
+  referenceRelation       String?        @db.VarChar(100)
+  /// Weekday the customer pays on, 0 = Sunday ... 6 = Saturday (optional).
+  collectionDay           Int?           @db.TinyInt
+  status                  CustomerStatus @default(ACTIVE)
+  notes                   String?        @db.Text
+  createdAt               DateTime       @default(now())
+  updatedAt               DateTime       @updatedAt
+
+  company     Company              @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  cashLoans   CashLoan[]
+  payments    Payment[]
+  assignments CustomerAssignment[]
+  followUps   FollowUp[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, code])
+  @@index([companyId, name])
+  @@index([companyId, mobile])
+  @@map("customers")
+}
+
+enum CustomerStatus {
+  ACTIVE
+  INACTIVE
+}
+
+/// A person who can sign in. Platform-level only: company access comes from CompanyMembership.
+model User {
+  id                 String    @id @default(uuid()) @db.VarChar(36)
+  /// What the person types to sign in. Stored lower case; compared case-insensitively.
+  username           String    @unique @db.VarChar(50)
+  /// Optional for now (the system has no e-mail features yet).
+  email              String?   @unique @db.VarChar(254)
+  name               String    @db.VarChar(150)
+  /// Argon2 hash. The plain password is never stored.
+  passwordHash       String    @db.VarChar(255)
+  /// Platform administrator (creates companies, users and memberships). Grants NO company data access.
+  isSuperAdmin       Boolean   @default(false)
+  isActive           Boolean   @default(true)
+  /// Set when an Owner deletes an agent. The row stays so payments, receipts and the audit log still
+  /// show who did what; the person can no longer sign in and no longer appears in lists.
+  deletedAt          DateTime?
+  mustChangePassword Boolean   @default(false)
+  /// Login protection: consecutive failures and a temporary lock.
+  failedLoginCount   Int       @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  memberships            CompanyMembership[]  @relation("MembershipUser")
+  grantedMemberships     CompanyMembership[]  @relation("MembershipGrantedBy")
+  sessions               Session[]
+  auditLogs              AuditLog[]
+  createdLoans           CashLoan[]
+  paymentsCollected      Payment[]            @relation("PaymentCollector")
+  paymentsEntered        Payment[]            @relation("PaymentEnteredBy")
+  paymentsReversed       Payment[]            @relation("PaymentReversedBy")
+  paymentsDecided        Payment[]            @relation("PaymentDecidedBy")
+  notificationReads      NotificationRead[]
+  attachmentsUploaded    Attachment[]         @relation("AttachmentUploadedBy")
+  attachmentsRemoved     Attachment[]         @relation("AttachmentRemovedBy")
+  followUpsCreated       FollowUp[]           @relation("FollowUpCreatedBy")
+  followUpsAssigned      FollowUp[]           @relation("FollowUpAssignedTo")
+  followUpsCompleted     FollowUp[]           @relation("FollowUpCompletedBy")
+  assignmentsMade        CustomerAssignment[] @relation("AssignedBy")
+  penaltyRulesEdited     PenaltyRule[]
+  penaltyEntriesMade     PenaltyEntry[]
+  restructuresAuthorised LoanRestructure[]
+  loanTopUpsMade         LoanTopUp[]
+  writeOffsAuthorised    LoanWriteOff[]       @relation("WriteOffAuthorisedBy")
+  settlementsAuthorised  LoanSettlement[]
+  writeOffsReversed      LoanWriteOff[]       @relation("WriteOffReversedBy")
+
+  @@map("users")
+}
+
+/// Which company a user may enter, and as what. This is the only door to business data.
+/// Owners hold one OWNER membership per company they run; agents hold an AGENT membership
+/// only for companies they are explicitly authorised for.
+model CompanyMembership {
+  id                     String      @id @default(uuid()) @db.VarChar(36)
+  userId                 String      @db.VarChar(36)
+  companyId              String      @db.VarChar(36)
+  role                   CompanyRole
+  /// Turned off to revoke access without losing history.
+  isActive               Boolean     @default(true)
+  /// Allows this user to see combined reports across the companies they belong to.
+  canViewCombinedReports Boolean     @default(false)
+  /// What a Collection Agent may do in this company (the Owner chooses per agent; ignored for Owners).
+  canAddCustomers        Boolean     @default(true)
+  canEditCustomers       Boolean     @default(true)
+  canEnterPayments       Boolean     @default(true)
+  canViewPayments        Boolean     @default(true)
+  canUseCollections      Boolean     @default(true)
+  /// May add a loan that was given earlier (with some instalments already paid) for assigned customers.
+  canAddExistingLoans    Boolean     @default(false)
+  /// Who granted this access (for accountability).
+  grantedById            String?     @db.VarChar(36)
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+
+  user      User    @relation("MembershipUser", fields: [userId], references: [id], onDelete: Restrict)
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  grantedBy User?   @relation("MembershipGrantedBy", fields: [grantedById], references: [id], onDelete: Restrict)
+
+  /// Sessions currently working inside this company.
+  sessions    Session[]            @relation("SessionActiveMembership")
+  /// Customers this member (an agent) is responsible for collecting from.
+  assignments CustomerAssignment[]
+
+  /// One role per person per company. Also the target of the Session composite key below.
+  @@unique([userId, companyId])
+  @@index([companyId])
+  @@index([grantedById])
+  @@map("company_memberships")
+}
+
+/// A signed-in browser session. Only a hash of the session token is stored.
+model Session {
+  id              String    @id @default(uuid()) @db.VarChar(36)
+  /// SHA-256 hex of the random token kept in the browser cookie.
+  tokenHash       String    @unique @db.Char(64)
+  userId          String    @db.VarChar(36)
+  /// The company the user is currently working in, if any.
+  activeCompanyId String?   @db.VarChar(36)
+  expiresAt       DateTime
+  lastUsedAt      DateTime  @default(now())
+  /// Set when the session is ended (logout, access revoked), so it stops working at once.
+  revokedAt       DateTime?
+  ipAddress       String?   @db.VarChar(45)
+  userAgent       String?   @db.VarChar(255)
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Composite key: the database itself rejects a session whose active company is not one
+  /// the same user has a membership for. (The app must still check the membership is active.)
+  activeMembership CompanyMembership? @relation("SessionActiveMembership", fields: [userId, activeCompanyId], references: [userId, companyId], onDelete: Restrict)
+
+  @@index([userId])
+  @@index([userId, activeCompanyId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// Append-only record of who did what. Rows are never edited or deleted by the application.
+/// companyId is empty only for platform-level events (for example creating a company).
+model AuditLog {
+  id          String       @id @default(uuid()) @db.VarChar(36)
+  occurredAt  DateTime     @default(now()) @db.DateTime(3)
+  companyId   String?      @db.VarChar(36)
+  /// Empty for system jobs.
+  actorUserId String?      @db.VarChar(36)
+  /// For example: auth.login, auth.login_failed, membership.granted, access.denied.
+  action      String       @db.VarChar(100)
+  entityType  String?      @db.VarChar(100)
+  entityId    String?      @db.VarChar(64)
+  outcome     AuditOutcome @default(SUCCESS)
+  /// Extra detail as JSON text. Never passwords, tokens or other secrets.
+  details     String?      @db.Text
+  ipAddress   String?      @db.VarChar(45)
+  userAgent   String?      @db.VarChar(255)
+
+  company Company? @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  actor   User?    @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, occurredAt])
+  @@index([actorUserId, occurredAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+/// How money was handed to the customer (also the set of ways a payment can be received).
+enum MoneyMethod {
+  CASH
+  BANK_TRANSFER
+  ONLINE
+  CHEQUE
+}
+
+/// How the interest on a cash loan is worked out.
+///   FIXED_AMOUNT: the owner types the total interest.
+///   PERCENT_OF_LOAN: total interest = loan amount x rate %, for the whole term (flat, not per year).
+/// ASSUMPTION to confirm with the client: the proposal only says "interest rate/fixed interest".
+enum InterestType {
+  FIXED_AMOUNT
+  PERCENT_OF_LOAN
+}
+
+/// Payment cycles from the proposal: fixed monthly date, two dates per month, or a custom list of dates.
+enum PaymentFrequency {
+  MONTHLY
+  TWICE_MONTHLY
+  WEEKLY
+  FORTNIGHTLY
+  CUSTOM
+}
+
+/// Loan statuses from the proposal. "Overdue" is also worked out from the schedule when shown.
+enum LoanStatus {
+  ACTIVE
+  COMPLETED
+  OVERDUE
+  RESTRUCTURED
+  CLOSED
+  WRITTEN_OFF
+  /// Closed for an agreed figure, which became a new loan.
+  SETTLED
+}
+
+/// A cash loan. Money columns are exact decimals. The repayment schedule lives in LoanInstalment.
+model CashLoan {
+  id                    String           @id @default(uuid()) @db.VarChar(36)
+  companyId             String           @db.VarChar(36)
+  customerId            String           @db.VarChar(36)
+  /// Human-friendly number, unique inside the company (for example CL-1001).
+  code                  String           @db.VarChar(20)
+  principal             Decimal          @db.Decimal(14, 2)
+  disbursementDate      DateTime         @db.Date
+  disbursementMethod    MoneyMethod
+  /// Cheque number, transfer reference and similar.
+  disbursementReference String?          @db.VarChar(100)
+  interestType          InterestType
+  interestMethod        InterestMethod   @default(FLAT)
+  /// Percentage typed by the owner (only for PERCENT_OF_LOAN).
+  interestRate          Decimal?         @db.Decimal(7, 3)
+  /// Total interest over the whole term, in money.
+  interestAmount        Decimal          @db.Decimal(14, 2)
+  totalPayable          Decimal          @db.Decimal(14, 2)
+  numberOfInstalments   Int
+  /// The regular instalment (the last one may differ by a few paise because of rounding).
+  instalmentAmount      Decimal          @db.Decimal(14, 2)
+  frequency             PaymentFrequency
+  /// Days of the month for MONTHLY (first only) and TWICE_MONTHLY (both); the weekday (0 = Sunday to 6) for WEEKLY and FORTNIGHTLY.
+  payDay1               Int?
+  payDay2               Int?
+  firstDueDate          DateTime         @db.Date
+  status                LoanStatus       @default(ACTIVE)
+  notes                 String?          @db.Text
+  closedAt              DateTime?
+  closeReason           String?          @db.VarChar(500)
+  /// Set when the loan has been restructured (its remaining schedule was replaced).
+  restructuredAt        DateTime?
+  /// Set when this loan is additional financing given on top of another loan of the same customer.
+  additionalToLoanId    String?          @db.VarChar(36)
+  /// True for a loan that was given earlier and added later with some instalments already paid.
+  isExisting            Boolean          @default(false)
+  /// Instalments of this loan due before this date are never charged a penalty (on top of the company rule).
+  penaltyFrom           DateTime?        @db.Date
+  /// When true, an instalment that was only part paid is cut down to what was paid once its due date has
+  /// passed, and the unpaid principal and interest move to the next instalment by themselves.
+  autoMoveUnpaid        Boolean          @default(false)
+  /// True when the Owner gave this loan its own penalty terms instead of the company rule.
+  penaltyCustom         Boolean          @default(false)
+  /// With penaltyCustom: false means no penalty at all on this loan.
+  penaltyCustomOn       Boolean          @default(true)
+  penaltyCustomMode     PenaltyMode?
+  penaltyCustomFixed    Decimal          @default(0) @db.Decimal(14, 2)
+  penaltyCustomPercent  Decimal          @default(0) @db.Decimal(7, 3)
+  penaltyCustomGrace    Int              @default(0)
+  penaltyCustomMax      Decimal?         @db.Decimal(14, 2)
+  penaltyCustomReason   String?          @db.VarChar(500)
+  /// CASH: a cash loan (CL-1001). APPLIANCE: an appliance sold on instalments (AF-1001). Both use the
+  /// same schedule, payments, penalties and collections; they are separate account types in the screens.
+  kind                  LoanKind         @default(CASH)
+  /// Appliance financing only. principal = salePrice - downPayment; the interest fields are the finance charge.
+  applianceCategory     String?          @db.VarChar(100)
+  applianceName         String?          @db.VarChar(150)
+  serialNumber          String?          @db.VarChar(100)
+  salePrice             Decimal?         @db.Decimal(14, 2)
+  downPayment           Decimal?         @db.Decimal(14, 2)
+  deliveryDate          DateTime?        @db.Date
+  deliveryNotes         String?          @db.VarChar(500)
+  createdById           String           @db.VarChar(36)
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  company         Company                  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  /// Composite key: the database itself rejects a loan whose customer belongs to another company.
+  customer        Customer                 @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: Restrict)
+  createdBy       User                     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  instalments     LoanInstalment[]
+  payments        Payment[]
+  penaltyEntries  PenaltyEntry[]
+  restructures    LoanRestructure[]
+  topUps          LoanTopUp[]
+  writeOff        LoanWriteOff?
+  /// Set when this loan was settled; and when this loan is the one a settlement created.
+  settlement      LoanSettlement?          @relation("SettledLoan")
+  settlementOf    LoanSettlement?          @relation("SettlementLoan")
+  carryForwards   InstalmentCarryForward[]
+  /// The loan this one tops up, and the top-ups given on this one.
+  additionalTo    CashLoan?                @relation("AdditionalFinancing", fields: [companyId, additionalToLoanId], references: [companyId, id], onDelete: Restrict)
+  additionalLoans CashLoan[]               @relation("AdditionalFinancing")
+  attachments     Attachment[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([companyId, customerId])
+  @@index([createdById])
+  @@index([companyId, additionalToLoanId])
+  @@map("cash_loans")
+}
+
+/// One line of a loan's repayment schedule. Overdue is worked out from dueDate and the balance.
+model LoanInstalment {
+  id             String    @id @default(uuid()) @db.VarChar(36)
+  companyId      String    @db.VarChar(36)
+  loanId         String    @db.VarChar(36)
+  /// 1, 2, 3 ... in due-date order.
+  number         Int
+  dueDate        DateTime  @db.Date
+  principalDue   Decimal   @db.Decimal(14, 2)
+  interestDue    Decimal   @db.Decimal(14, 2)
+  /// principalDue + interestDue (the expected amount).
+  expectedAmount Decimal   @db.Decimal(14, 2)
+  /// Everything received on this instalment: principalPaid + interestPaid + penaltyPaid.
+  amountReceived Decimal   @default(0) @db.Decimal(14, 2)
+  principalPaid  Decimal   @default(0) @db.Decimal(14, 2)
+  interestPaid   Decimal   @default(0) @db.Decimal(14, 2)
+  /// Interest the Owner did not charge (an early payment). Already taken out of interestDue.
+  interestWaived Decimal   @default(0) @db.Decimal(14, 2)
+  penaltyPaid    Decimal   @default(0) @db.Decimal(14, 2)
+  /// Total penalty charged on this instalment. Filled in by the penalty module later.
+  penalty        Decimal   @default(0) @db.Decimal(14, 2)
+  /// Set when a restructure replaced what was still unpaid on this instalment (display only).
+  supersededAt   DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  company Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan    CashLoan @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+
+  allocations    PaymentAllocation[]
+  penaltyEntries PenaltyEntry[]
+  carriedOut     InstalmentCarryForward[] @relation("CarriedFrom")
+  carriedIn      InstalmentCarryForward[] @relation("CarriedTo")
+
+  @@unique([companyId, id])
+  @@unique([loanId, number])
+  @@index([companyId, dueDate])
+  @@map("loan_instalments")
+}
+
+enum PaymentStatus {
+  /// Entered but not yet verified (a cheque not cleared, an online payment not checked). It changes
+  /// nothing on the loan until the Owner confirms it.
+  PENDING
+  CONFIRMED
+  REVERSED
+  /// A pending payment the Owner rejected (the cheque bounced or the payment was not real).
+  BOUNCED
+}
+
+/// Money received from a customer against a cash loan. Never deleted: a wrong payment is
+/// reversed (status REVERSED) and the original stays in the history.
+model Payment {
+  id               String        @id @default(uuid()) @db.VarChar(36)
+  companyId        String        @db.VarChar(36)
+  customerId       String        @db.VarChar(36)
+  cashLoanId       String        @db.VarChar(36)
+  /// Printed on the receipt, unique inside the company (for example R-1001).
+  receiptNumber    String        @db.VarChar(20)
+  /// When the money was received (stored in UTC).
+  paidAt           DateTime      @db.DateTime(3)
+  amount           Decimal       @db.Decimal(14, 2)
+  method           MoneyMethod
+  /// Cheque number, transfer reference and similar.
+  reference        String?       @db.VarChar(100)
+  /// Who physically collected the money.
+  collectedById    String        @db.VarChar(36)
+  /// Who typed the entry into the system.
+  enteredById      String        @db.VarChar(36)
+  notes            String?       @db.Text
+  status           PaymentStatus @default(CONFIRMED)
+  reversedAt       DateTime?     @db.DateTime(3)
+  reversedById     String?       @db.VarChar(36)
+  reversalReason   String?       @db.VarChar(500)
+  /// True for the "opening entry" of an existing loan: what the customer paid before the loan was added.
+  /// It is not money received today, so it stays out of the collection totals.
+  isOpening        Boolean       @default(false)
+  /// What the entry asked for, kept for when a pending payment is confirmed and allocated.
+  firstInstalment  Int?
+  carryForward     Boolean       @default(false)
+  /// The Owner's own split of the money (JSON list of instalment, penalty, interest, principal in paise). Empty means the usual order.
+  manualAllocation String?       @db.Text
+  /// When the Owner confirmed or rejected a pending payment, who, and why (a rejection needs a reason).
+  decidedAt        DateTime?     @db.DateTime(3)
+  decidedById      String?       @db.VarChar(36)
+  decisionNote     String?       @db.VarChar(500)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  company       Company                  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  customer      Customer                 @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: Restrict)
+  loan          CashLoan                 @relation(fields: [companyId, cashLoanId], references: [companyId, id], onDelete: Restrict)
+  collectedBy   User                     @relation("PaymentCollector", fields: [collectedById], references: [id], onDelete: Restrict)
+  enteredBy     User                     @relation("PaymentEnteredBy", fields: [enteredById], references: [id], onDelete: Restrict)
+  reversedBy    User?                    @relation("PaymentReversedBy", fields: [reversedById], references: [id], onDelete: Restrict)
+  decidedBy     User?                    @relation("PaymentDecidedBy", fields: [decidedById], references: [id], onDelete: Restrict)
+  allocations   PaymentAllocation[]
+  carryForwards InstalmentCarryForward[]
+  attachments   Attachment[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, receiptNumber])
+  @@index([companyId, paidAt])
+  @@index([companyId, cashLoanId])
+  @@index([companyId, customerId])
+  @@index([collectedById])
+  @@index([enteredById])
+  @@index([decidedById])
+  @@index([reversedById])
+  @@map("payments")
+}
+
+/// How one payment was applied: how much went to the penalty, interest and principal of one instalment.
+model PaymentAllocation {
+  id           String   @id @default(uuid()) @db.VarChar(36)
+  companyId    String   @db.VarChar(36)
+  paymentId    String   @db.VarChar(36)
+  instalmentId String   @db.VarChar(36)
+  penalty      Decimal  @default(0) @db.Decimal(14, 2)
+  interest     Decimal  @default(0) @db.Decimal(14, 2)
+  principal    Decimal  @default(0) @db.Decimal(14, 2)
+  /// Interest given up with this payment, so a reversal can bring it back.
+  interestWaived Decimal @default(0) @db.Decimal(14, 2)
+  createdAt    DateTime @default(now())
+
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  payment    Payment        @relation(fields: [companyId, paymentId], references: [companyId, id], onDelete: Restrict)
+  instalment LoanInstalment @relation(fields: [companyId, instalmentId], references: [companyId, id], onDelete: Restrict)
+
+  @@index([companyId, paymentId])
+  @@index([companyId, instalmentId])
+  @@map("payment_allocations")
+}
+
+/// Which collection agent looks after which customer. A Collection Agent only sees customers
+/// assigned to them (the proposal: "Assigned customer records"). Owners see every customer.
+/// An assignment is never deleted: it is ended (endedAt) so the history stays.
+model CustomerAssignment {
+  id           String    @id @default(uuid()) @db.VarChar(36)
+  companyId    String    @db.VarChar(36)
+  customerId   String    @db.VarChar(36)
+  agentId      String    @db.VarChar(36)
+  assignedById String    @db.VarChar(36)
+  createdAt    DateTime  @default(now())
+  /// Set when the customer is taken off this agent; empty while the assignment is active.
+  endedAt      DateTime?
+
+  company    Company           @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  /// Composite keys: the customer and the agent must both belong to this same company.
+  customer   Customer          @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: Restrict)
+  membership CompanyMembership @relation(fields: [agentId, companyId], references: [userId, companyId], onDelete: Restrict)
+  assignedBy User              @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, customerId])
+  @@index([agentId, companyId, endedAt])
+  @@index([assignedById])
+  @@map("customer_assignments")
+}
+
+/// How a late instalment is charged. The proposal says the Owner configures the penalty rules but does
+/// not give a formula, so the Owner chooses one of these four and fills in the numbers.
+///   ONE_TIME_FIXED:   one fixed amount once the instalment is late (after the grace days).
+///   ONE_TIME_PERCENT: one charge of a percentage of the instalment amount.
+///   DAILY_FIXED:      a fixed amount for every day late (after the grace days).
+///   DAILY_PERCENT:    a percentage of the instalment amount for every day late.
+enum PenaltyMode {
+  ONE_TIME_FIXED
+  ONE_TIME_PERCENT
+  DAILY_FIXED
+  DAILY_PERCENT
+}
+
+/// One penalty rule per company (empty or disabled means no penalties are charged).
+model PenaltyRule {
+  id               String      @id @default(uuid()) @db.VarChar(36)
+  companyId        String      @unique @db.VarChar(36)
+  enabled          Boolean     @default(false)
+  mode             PenaltyMode @default(ONE_TIME_FIXED)
+  /// Used by the FIXED modes.
+  fixedAmount      Decimal     @default(0) @db.Decimal(14, 2)
+  /// Used by the PERCENT modes (a percentage such as 2.5).
+  percentRate      Decimal     @default(0) @db.Decimal(7, 3)
+  /// Penalty only starts once an instalment is more than this many days late.
+  graceDays        Int         @default(0)
+  /// The most that can be charged on one instalment (empty means no limit).
+  maxPerInstalment Decimal?    @db.Decimal(14, 2)
+  /// Only instalments due on or after this date are charged, so switching the rule on never
+  /// penalises the past.
+  appliesFrom      DateTime    @db.Date
+  /// The last day penalties were brought up to date for this company.
+  lastRunOn        DateTime?   @db.Date
+  updatedById      String      @db.VarChar(36)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  updatedBy User    @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@index([updatedById])
+  @@map("penalty_rules")
+}
+
+enum PenaltyEntryType {
+  ACCRUED
+  WAIVED
+  /// Moved to or from another instalment of the same loan (a carry-forward). Negative where it left.
+  CARRIED
+}
+
+/// The history of an instalment's penalty: what the system charged and what the Owner waived.
+/// LoanInstalment.penalty is always the sum of these amounts. Rows are never edited or deleted.
+model PenaltyEntry {
+  id           String           @id @default(uuid()) @db.VarChar(36)
+  companyId    String           @db.VarChar(36)
+  loanId       String           @db.VarChar(36)
+  instalmentId String           @db.VarChar(36)
+  type         PenaltyEntryType
+  /// Positive when charged, negative when waived.
+  amount       Decimal          @db.Decimal(14, 2)
+  reason       String?          @db.VarChar(500)
+  /// Empty for charges made by the system.
+  createdById  String?          @db.VarChar(36)
+  createdAt    DateTime         @default(now())
+
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan       CashLoan       @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+  instalment LoanInstalment @relation(fields: [companyId, instalmentId], references: [companyId, id], onDelete: Restrict)
+  createdBy  User?          @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, loanId])
+  @@index([companyId, instalmentId])
+  @@index([createdById])
+  @@map("penalty_entries")
+}
+
+/// One restructure of a cash loan: what was still owed, the new terms, and a copy of the old schedule.
+/// Never edited or deleted, so the loan's restructuring history is always complete.
+model LoanRestructure {
+  id                   String            @id @default(uuid()) @db.VarChar(36)
+  companyId            String            @db.VarChar(36)
+  loanId               String            @db.VarChar(36)
+  restructuredOn       DateTime          @db.Date
+  reason               String            @db.VarChar(500)
+  notes                String?           @db.Text
+  /// What was still unpaid on the old schedule at that moment.
+  outstandingPrincipal Decimal           @db.Decimal(14, 2)
+  outstandingInterest  Decimal           @db.Decimal(14, 2)
+  outstandingPenalty   Decimal           @db.Decimal(14, 2)
+  /// What the restructure did with the old interest and penalty.
+  carriedInterest      Boolean
+  waivedPenalty        Decimal           @db.Decimal(14, 2)
+  /// The new schedule.
+  newInterest          Decimal           @db.Decimal(14, 2)
+  newInstalments       Int
+  /// JSON text: the loan's terms and every instalment as they were before.
+  previousSchedule     String            @db.LongText
+  /// Reducing-balance loans only (all empty on a flat loan): the first instalment on the new terms,
+  /// and the new instalment amount, cycle, first date and payment days. The loan keeps its own terms.
+  fromInstalment       Int?
+  instalmentAmount     Decimal?          @db.Decimal(14, 2)
+  frequency            PaymentFrequency?
+  firstDueDate         DateTime?         @db.Date
+  payDay1              Int?
+  payDay2              Int?
+  authorisedById       String            @db.VarChar(36)
+  createdAt            DateTime          @default(now())
+
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan         CashLoan @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+  authorisedBy User     @relation(fields: [authorisedById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, loanId])
+  @@index([authorisedById])
+  @@map("loan_restructures")
+}
+
+/// Which money a top-up's own interest rate applies to.
+enum TopUpRateScope {
+  NEW_ONLY
+  WHOLE
+}
+
+/// More money given to the customer on a reducing-balance loan that is still running. The amount is
+/// added to the loan's principal from instalment `fromInstalment` on, and the rest of the schedule is
+/// worked out again (interest on the bigger balance).
+model LoanTopUp {
+  id               String         @id @default(uuid()) @db.VarChar(36)
+  companyId        String         @db.VarChar(36)
+  loanId           String         @db.VarChar(36)
+  amount           Decimal        @db.Decimal(14, 2)
+  givenOn          DateTime       @db.Date
+  method           MoneyMethod
+  /// Cheque number, transfer reference and similar.
+  reference        String?        @db.VarChar(100)
+  note             String?        @db.VarChar(500)
+  /// The instalment whose interest is the first to be worked out on the bigger balance.
+  fromInstalment   Int
+  /// The rate typed for this top-up (a percentage per instalment period); null means the loan's rate.
+  rate             Decimal?       @db.Decimal(7, 3)
+  rateApplies      TopUpRateScope @default(NEW_ONLY)
+  /// A new instalment amount from this top-up on; null means the instalment did not change.
+  instalmentAmount Decimal?       @db.Decimal(14, 2)
+  /// Flat-interest loans only (all empty on a reducing loan): how the interest on the new money was
+  /// given, the interest in money, what was still to be paid before, and the instalments left after.
+  interestType     InterestType?
+  interestAmount   Decimal?       @db.Decimal(14, 2)
+  balanceBefore    Decimal?       @db.Decimal(14, 2)
+  instalmentsLeft  Int?
+  createdById      String         @db.VarChar(36)
+  createdAt        DateTime       @default(now())
+
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan      CashLoan @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+  createdBy User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, loanId])
+  @@index([createdById])
+  @@map("loan_top_ups")
+}
+
+/// A loan written off as lost (proposal section 9). One per loan. A write-off made by mistake can be
+/// reversed; the row then stays with the reversal details, so the history is kept.
+model LoanWriteOff {
+  id                   String    @id @default(uuid()) @db.VarChar(36)
+  companyId            String    @db.VarChar(36)
+  loanId               String    @unique @db.VarChar(36)
+  writtenOffOn         DateTime  @db.Date
+  outstandingPrincipal Decimal   @db.Decimal(14, 2)
+  outstandingInterest  Decimal   @db.Decimal(14, 2)
+  outstandingPenalty   Decimal   @db.Decimal(14, 2)
+  /// principal + interest + penalty
+  totalWrittenOff      Decimal   @db.Decimal(14, 2)
+  reason               String    @db.VarChar(500)
+  notes                String?   @db.Text
+  authorisedById       String    @db.VarChar(36)
+  createdAt            DateTime  @default(now())
+  reversedAt           DateTime?
+  reversedById         String?   @db.VarChar(36)
+  reversalReason       String?   @db.VarChar(500)
+
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan         CashLoan @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+  authorisedBy User     @relation("WriteOffAuthorisedBy", fields: [authorisedById], references: [id], onDelete: Restrict)
+  reversedBy   User?    @relation("WriteOffReversedBy", fields: [reversedById], references: [id], onDelete: Restrict)
+
+  @@unique([companyId, loanId])
+  @@index([authorisedById])
+  @@index([reversedById])
+  @@map("loan_write_offs")
+}
+
+/// An unpaid loan closed for one agreed figure. The old loan keeps its history; the figure is a new loan
+/// for which no money was given.
+model LoanSettlement {
+  id                   String   @id @default(uuid()) @db.VarChar(36)
+  companyId            String   @db.VarChar(36)
+  oldLoanId            String   @db.VarChar(36)
+  newLoanId            String   @db.VarChar(36)
+  settledOn            DateTime @db.Date
+  /// What was owed on the old loan at that moment.
+  outstandingPrincipal Decimal  @db.Decimal(14, 2)
+  outstandingInterest  Decimal  @db.Decimal(14, 2)
+  outstandingPenalty   Decimal  @db.Decimal(14, 2)
+  agreedAmount         Decimal  @db.Decimal(14, 2)
+  /// owed - agreed
+  waivedAmount         Decimal  @db.Decimal(14, 2)
+  reason               String   @db.VarChar(500)
+  authorisedById       String   @db.VarChar(36)
+  createdAt            DateTime @default(now())
+
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  oldLoan      CashLoan @relation("SettledLoan", fields: [companyId, oldLoanId], references: [companyId, id], onDelete: Restrict)
+  newLoan      CashLoan @relation("SettlementLoan", fields: [companyId, newLoanId], references: [companyId, id], onDelete: Restrict)
+  authorisedBy User     @relation(fields: [authorisedById], references: [id], onDelete: Restrict)
+
+  @@unique([companyId, oldLoanId])
+  @@unique([companyId, newLoanId])
+  @@index([authorisedById])
+  @@map("loan_settlements")
+}
+
+/// When a payment only part-paid an instalment, the Owner can move what is still unpaid on it (with its
+/// penalty) to the next instalment. This is the record of that move, so the history is complete and
+/// it can be undone if the payment is reversed.
+model InstalmentCarryForward {
+  id               String    @id @default(uuid()) @db.VarChar(36)
+  companyId        String    @db.VarChar(36)
+  loanId           String    @db.VarChar(36)
+  /// The payment that moved the balance. Empty when the loan moved it by itself after the due date.
+  paymentId        String?   @db.VarChar(36)
+  fromInstalmentId String    @db.VarChar(36)
+  toInstalmentId   String    @db.VarChar(36)
+  principal        Decimal   @db.Decimal(14, 2)
+  interest         Decimal   @db.Decimal(14, 2)
+  penalty          Decimal   @db.Decimal(14, 2)
+  createdAt        DateTime  @default(now())
+  /// Set when the payment was reversed and the move was undone.
+  reversedAt       DateTime?
+
+  company Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan    CashLoan       @relation(fields: [companyId, loanId], references: [companyId, id], onDelete: Restrict)
+  payment Payment?       @relation(fields: [companyId, paymentId], references: [companyId, id], onDelete: Restrict)
+  from    LoanInstalment @relation("CarriedFrom", fields: [companyId, fromInstalmentId], references: [companyId, id], onDelete: Restrict)
+  to      LoanInstalment @relation("CarriedTo", fields: [companyId, toInstalmentId], references: [companyId, id], onDelete: Restrict)
+
+  @@index([companyId, loanId])
+  @@index([companyId, paymentId])
+  @@index([companyId, fromInstalmentId])
+  @@index([companyId, toInstalmentId])
+  @@map("instalment_carry_forwards")
+}
+
+enum NotificationType {
+  PAYMENT_DUE
+  PAYMENT_OVERDUE
+  MULTIPLE_MISSED
+  LOAN_MATURITY
+  PENDING_APPROVAL
+  FOLLOW_UP
+  PAYMENT_CONFIRMED
+  PAYMENT_REJECTED
+}
+
+/// An internal reminder or alert (never sent to customers). Rows are worked out from the loans and
+/// payments by `syncNotifications` and are never edited by hand. `key` is unique inside a company, so
+/// the same thing is never alerted twice; when the cause goes away (instalment paid, payment
+/// confirmed) the row is marked resolved. Who has read it is kept per user in NotificationRead.
+model Notification {
+  id          String           @id @default(uuid()) @db.VarChar(36)
+  companyId   String           @db.VarChar(36)
+  type        NotificationType
+  /// For example "OVERDUE:<loanId>". Unique inside the company.
+  key         String           @db.VarChar(120)
+  title       String           @db.VarChar(150)
+  body        String           @db.VarChar(500)
+  /// What it is about. Plain ids (not foreign keys): an alert is derived data, not a record.
+  customerId  String?          @db.VarChar(36)
+  loanId      String?          @db.VarChar(36)
+  paymentId   String?          @db.VarChar(36)
+  /// Set when the alert is meant for one person only (their follow-up, or the decision on a payment they entered).
+  userId      String?          @db.VarChar(36)
+  /// The date the alert is about (for example the due date).
+  relatedDate DateTime?        @db.Date
+  resolvedAt  DateTime?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  company Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  reads   NotificationRead[]
+
+  @@unique([companyId, key])
+  @@index([companyId, resolvedAt, createdAt])
+  @@index([customerId])
+  @@index([userId])
+  @@map("notifications")
+}
+
+/// "This user has read this notification."
+model NotificationRead {
+  id             String   @id @default(uuid()) @db.VarChar(36)
+  notificationId String   @db.VarChar(36)
+  userId         String   @db.VarChar(36)
+  readAt         DateTime @default(now())
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Restrict)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([notificationId, userId])
+  @@index([userId])
+  @@map("notification_reads")
+}
+
+enum FollowUpStatus {
+  OPEN
+  DONE
+  CANCELLED
+}
+
+/// "Contact this customer again on this date." Set by an Owner or an Agent for one of their customers.
+/// When the date arrives, the person it is assigned to gets a notification. Never deleted.
+model FollowUp {
+  id            String         @id @default(uuid()) @db.VarChar(36)
+  companyId     String         @db.VarChar(36)
+  customerId    String         @db.VarChar(36)
+  /// Who has to do it.
+  assignedToId  String         @db.VarChar(36)
+  dueDate       DateTime       @db.Date
+  note          String         @db.VarChar(500)
+  status        FollowUpStatus @default(OPEN)
+  /// What came of it (filled in when it is marked done).
+  outcome       String?        @db.VarChar(500)
+  createdById   String         @db.VarChar(36)
+  createdAt     DateTime       @default(now())
+  completedAt   DateTime?
+  completedById String?        @db.VarChar(36)
+  updatedAt     DateTime       @updatedAt
+
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  customer    Customer @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: Restrict)
+  assignedTo  User     @relation("FollowUpAssignedTo", fields: [assignedToId], references: [id], onDelete: Restrict)
+  createdBy   User     @relation("FollowUpCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  completedBy User?    @relation("FollowUpCompletedBy", fields: [completedById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, status, dueDate])
+  @@index([customerId])
+  @@index([assignedToId])
+  @@index([createdById])
+  @@index([completedById])
+  @@map("follow_ups")
+}
+
+/// How notifications behave in one company: when they start, and which kinds are switched on.
+/// A company without a row uses the defaults below.
+model NotificationSetting {
+  id                String   @id @default(uuid()) @db.VarChar(36)
+  companyId         String   @unique @db.VarChar(36)
+  /// "Payment due" starts this many days before the due date.
+  dueDaysAhead      Int      @default(3)
+  /// "Multiple missed" starts at this many overdue instalments on one loan.
+  missedThreshold   Int      @default(2)
+  /// "Loan maturity" starts this many days before the last instalment.
+  maturityDaysAhead Int      @default(7)
+  dueEnabled        Boolean  @default(true)
+  overdueEnabled    Boolean  @default(true)
+  missedEnabled     Boolean  @default(true)
+  maturityEnabled   Boolean  @default(true)
+  pendingEnabled    Boolean  @default(true)
+  followUpEnabled   Boolean  @default(true)
+  decisionEnabled   Boolean  @default(true)
+  updatedById       String   @db.VarChar(36)
+  updatedAt         DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  @@map("notification_settings")
+}
+
+/// FLAT: interest is fixed up front for the whole term. REDUCING: a percentage of the principal still
+/// unpaid is charged for every instalment period, so paying more principal lowers the interest.
+enum InterestMethod {
+  FLAT
+  REDUCING
+}
+
+enum LoanKind {
+  CASH
+  APPLIANCE
+}
+
+enum AttachmentKind {
+  LOAN_DOCUMENT
+  PAYMENT_PROOF
+}
+
+/// A file kept with a loan (agreement, ID copy, ...) or with a payment (screenshot, cheque photo).
+/// The file itself lives in the storage folder (outside the website folder); this row says what it is.
+/// Nothing is physically deleted: "removing" only hides it (removedAt), and the file stays on disk.
+model Attachment {
+  id           String         @id @default(uuid()) @db.VarChar(36)
+  companyId    String         @db.VarChar(36)
+  kind         AttachmentKind
+  /// Set for a loan document.
+  loanId       String?        @db.VarChar(36)
+  /// Set for a payment proof.
+  paymentId    String?        @db.VarChar(36)
+  /// What it is, for example "Agreement" or "ID proof".
+  label        String         @db.VarChar(60)
+  /// The name the file had when it was chosen (shown to people, never used as a path).
+  fileName     String         @db.VarChar(200)
+  /// Where it is kept, inside the storage folder. Made by the system.
+  storedName   String         @unique @db.VarChar(120)
+  mimeType     String         @db.VarChar(60)
+  sizeBytes    Int
+  note         String?        @db.VarChar(300)
+  uploadedById String         @db.VarChar(36)
+  createdAt    DateTime       @default(now())
+  removedAt    DateTime?
+  removedById  String?        @db.VarChar(36)
+
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  loan       CashLoan? @relation(fields: [loanId], references: [id], onDelete: Restrict)
+  payment    Payment?  @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  uploadedBy User      @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict)
+  removedBy  User?     @relation("AttachmentRemovedBy", fields: [removedById], references: [id], onDelete: Restrict)
+
+  @@index([loanId])
+  @@index([paymentId])
+  @@index([companyId, kind])
+  @@index([uploadedById])
+  @@index([removedById])
+  @@map("attachments")
+}
+
+/// A message the Owner wrote once and sends again: rules, policy, voucher and so on.
+model MessageTemplate {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  companyId String   @db.VarChar(36)
+  title     String   @db.VarChar(100)
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+
+  @@index([companyId])
+  @@map("message_templates")
+}

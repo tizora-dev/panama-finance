@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+/* Dark mode follows the "dark" class on <html>. The class is set by the theme toggle and by a
+   small script in layout.tsx that runs before the page paints (no flash). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #eef0f2;
+  --foreground: #0f172a;
+  color-scheme: light;
+}
+
+.dark {
+  --background: #020617;
+  --foreground: #e2e8f0;
+  color-scheme: dark;
+}
+
+/* Brand colours. The whole app is written with the "blue" and "indigo" names; here they are mapped
+   to a deep green and a teal (the look of the design reference). Delete this block to get the
+   original blue theme back. */
+@theme {
+  --color-blue-50: #ecfdf3;
+  --color-blue-100: #d3f8e1;
+  --color-blue-200: #a9efc7;
+  --color-blue-300: #6fdfa4;
+  --color-blue-400: #34c77b;
+  --color-blue-500: #16a265;
+  --color-blue-600: #0d7a4f;
+  --color-blue-700: #0a6642;
+  --color-blue-800: #0a5237;
+  --color-blue-900: #08412d;
+  --color-blue-950: #032a1c;
+
+  --color-indigo-50: #f0fdfa;
+  --color-indigo-100: #ccfbf1;
+  --color-indigo-200: #99f6e4;
+  --color-indigo-300: #5eead4;
+  --color-indigo-400: #2dd4bf;
+  --color-indigo-500: #14b8a6;
+  --color-indigo-600: #0d9488;
+  --color-indigo-700: #0f766e;
+  --color-indigo-800: #115e59;
+  --color-indigo-900: #134e4a;
+  --color-indigo-950: #042f2e;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+/* Drop-downs: the same look everywhere, with the arrow a little way in from the edge and the text
+   never running under it. (Not inside a layer, so it wins over the padding utilities on each select.) */
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 2.4rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.8rem center;
+  background-size: 1rem 1rem;
+  text-overflow: ellipsis;
+}
+
+.dark select:not([multiple]):not([size]) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+select:disabled:not([multiple]):not([size]) {
+  opacity: 0.6;
+}
